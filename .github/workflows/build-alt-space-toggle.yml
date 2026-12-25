@@ -1,0 +1,45 @@
+name: build-alt-space-toggle
+
+on:
+  push:
+    branches: [alt-space-toggle]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+
+jobs:
+  build:
+    name: build windows x64 (release-fast)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: arke-alt-space-toggle
+          workspaces: ". -> target"
+
+      - name: Build arke.exe (release-fast)
+        run: cargo build --locked --profile release-fast -p arke-app --bin arke
+
+      - name: Show artifact info
+        shell: pwsh
+        run: |
+          $exe = "target/release-fast/arke.exe"
+          Get-Item $exe | Select-Object FullName, Length, LastWriteTime
+          Get-FileHash $exe -Algorithm SHA256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arke-alt-space-toggle-x64
+          path: target/release-fast/arke.exe
+          if-no-files-found: error
+          retention-days: 7
