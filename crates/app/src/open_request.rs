@@ -546,17 +546,27 @@ pub(crate) fn handle_search(
     true
 }
 
-/// The global hotkey (#293): the window used last on this virtual desktop comes forward with the
-/// cursor in "Search this PC" (what is typed there stays); with no window there (Arke in the
-/// background, or its windows on other desktops, #664) a window of its own opens for it.
+/// The global hotkey (#293): if the window used last on this virtual desktop is already active,
+/// pressing the hotkey again closes it (keeping Arke resident when configured); otherwise it
+/// comes forward with the cursor in "Search this PC" (what is typed there stays). With no window
+/// there (Arke in the background, or its windows on other desktops, #664) a window of its own
+/// opens for it.
 pub(crate) fn bring_forward_to_search(cx: &mut App, services: &Services) {
     if let Some(host) = last_window_here(cx) {
+        let mut activated = false;
         let shown = host.update(cx, |workspace, window, cx| {
-            bring_to_front(window, None);
-            workspace.focus_computer_search(window, cx);
+            if window.is_window_active() {
+                window.remove_window();
+            } else {
+                bring_to_front(window, None);
+                workspace.focus_computer_search(window, cx);
+                activated = true;
+            }
         });
         if shown.is_ok() {
-            cx.activate(true);
+            if activated {
+                cx.activate(true);
+            }
             return;
         }
     }
