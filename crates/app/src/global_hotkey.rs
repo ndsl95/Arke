@@ -61,6 +61,7 @@ impl Backend for SystemBackend {
 pub(crate) struct State {
     chord: Option<String>,
     registration: Option<Box<dyn Any>>,
+    retry: Option<gpui::Task<()>>,
     failed: Option<(String, HotkeyError)>,
 }
 
@@ -95,13 +96,15 @@ pub(crate) fn follow(
     // Gives the key back before Arke quits, rather than leaving it to the process's end.
     cx.on_app_quit(|cx| {
         if cx.has_global::<State>() {
-            cx.global_mut::<State>().registration = None;
+            let state = cx.global_mut::<State>();
+            state.retry = None;
+            state.registration = None;
         }
         async {}
     })
     .detach();
     let follow_setting = move |store: &Entity<SettingsStore>, cx: &mut App| {
-        sync(store, &*backend, &tx, cx);
+        sync(store, &backend, &tx, cx);
     };
     follow_setting(store, cx);
     cx.observe(store, move |store, cx| follow_setting(&store, cx))
@@ -111,7 +114,7 @@ pub(crate) fn follow(
 /// Registers, replaces or gives back the key to match the setting.
 fn sync(
     store: &Entity<SettingsStore>,
-    backend: &dyn Backend,
+    backend: &Rc<dyn Backend>,
     presses: &flume::Sender<()>,
     cx: &mut App,
 ) {
@@ -127,6 +130,7 @@ fn sync(
         return;
     }
     // The old key goes first: the new one may be a change of its modifiers only.
+    state.retry = None;
     state.registration = None;
     state.failed = None;
     state.chord.clone_from(&wanted);
@@ -145,11 +149,58 @@ fn sync(
         }
         Err(err) => {
             log::warn!("global hotkey: {wanted} not registered: {err}");
-            state.failed = Some((wanted, err));
+            let retryable = !matches!(err, HotkeyError::Unsupported);
+            state.failed = Some((wanted.clone(), err));
+            if retryable {
+                retry_registration(wanted, Rc::clone(backend), presses.clone(), cx);
+            }
         }
     }
     // `global_mut` tells the settings page, which says why when the key isn't registered
     // (`redraw::Stores::HOTKEY`).
+}
+
+/// A launcher may briefly own the key during sign-in. Only retry failed bindings.
+/// Dropping the task on a settings change or quit cancels the pending timer.
+fn retry_registration(
+    wanted: String,
+    backend: Rc<dyn Backend>,
+    presses: flume::Sender<()>,
+    cx: &mut App,
+) {
+    let Some(chord) = Chord::parse(&wanted) else { return };
+    let task = cx.spawn(async move |cx| {
+        let mut seconds = 2;
+        loop {
+            let wait = std::time::Duration::from_secs(seconds);
+            cx.background_executor().timer(wait).await;
+            let done = cx.update(|cx| {
+                let state = cx.global::<State>();
+                if state.chord.as_ref() != Some(&wanted) || state.failed.is_none() {
+                    return true;
+                }
+                match backend.register(&chord, presses.clone()) {
+                    Ok(registration) => {
+                        let state = cx.global_mut::<State>();
+                        state.registration = Some(registration);
+                        state.failed = None;
+                        log::info!("global hotkey: {wanted} registered on retry");
+                        true
+                    }
+                    Err(err) => {
+                        let stop = matches!(err, HotkeyError::Unsupported);
+                        cx.global_mut::<State>().failed = Some((wanted.clone(), err));
+                        stop
+                    }
+                }
+            });
+            if done {
+                break;
+            }
+            seconds = (seconds * 2).min(60);
+        }
+    });
+    cx.global_mut::<State>().retry = Some(task);
 }
 
 #[cfg(test)]
@@ -276,6 +327,18 @@ mod tests {
         set_key(Some("ctrl-alt-g"), cx);
         cx.update(|cx| assert_eq!(failure("ctrl-alt-f", cx), None));
         assert_eq!(*fake.live.borrow(), ["1g"]);
+    }
+
+    #[gpui::test]
+    fn released_key_is_registered_without_a_settings_change(cx: &mut TestAppContext) {
+        let (fake, _) = start(cx);
+        fake.taken.borrow_mut().push("1f".to_owned());
+        set_key(Some("ctrl-alt-f"), cx);
+        fake.taken.borrow_mut().clear();
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(*fake.live.borrow(), ["1f"]);
+        cx.update(|cx| assert_eq!(failure("ctrl-alt-f", cx), None));
     }
 
     #[gpui::test]
