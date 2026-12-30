@@ -7482,6 +7482,18 @@ shortcuts.global:
   uk: Працює в будь-якій програмі
   sk: Funguje v každom programe
   cs: Funguje v libovolném programu
+shortcuts.register_again:
+  en: Re-register
+  zh-CN: 重新注册
+  zh-TW: 重新註冊
+shortcuts.registered:
+  en: Registered · Works in every app
+  zh-CN: 已注册 · 可在任意程序中使用
+  zh-TW: 已註冊 · 可在任何程式中使用
+shortcuts.registration_help:
+  en: "Global search shortcut registration failed. Resolve any conflict, then open Settings → Keyboard shortcuts and click Re-register next to global search, or choose another shortcut."
+  zh-CN: "全局搜索快捷键注册失败。请解除快捷键冲突后，打开「设置 → 键盘快捷键」，在「调出 Arke 并搜索这台电脑」旁点击「重新注册」，或换一个快捷键。"
+  zh-TW: "全域搜尋快速鍵註冊失敗。請解除快速鍵衝突後，開啟「設定 → 鍵盤快速鍵」，在「叫出 Arke 並搜尋這台電腦」旁按「重新註冊」，或更換快速鍵。"
 shortcuts.global_taken:
   en: "%{key} is already used by another program"
   zh-TW: "%{key} 已被其他程式使用"

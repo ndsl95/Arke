@@ -476,6 +476,18 @@ impl Row<'_> {
             _ => format!("{of}-{id}-{}", at + 1),
         };
         let mut cells: Vec<AnyElement> = Vec::new();
+        if id == crate::global_hotkey::COMMAND_ID && !self.keys.is_empty() && slot.is_none() {
+            cells.push(
+                button(
+                    ("shortcut-register", self.ix),
+                    "shortcut-register-global-search".to_owned(),
+                    t!("shortcuts.register_again"),
+                    |_, _, cx| crate::global_hotkey::register_again(cx),
+                )
+                .mr(theme::s_8())
+                .into_any_element(),
+            );
+        }
         for (at, key) in self.keys.iter().enumerate() {
             let here = Slot::Key(at);
             if slot == Some(here) {
@@ -620,6 +632,9 @@ fn notes(
         }
         (Some(_), Some(key)) => {
             t!("shortcuts.global_failed", key = commands::display(key, cx)).into_owned()
+        }
+        (None, Some(_)) if crate::global_hotkey::registered(cx) => {
+            t!("shortcuts.registered").into_owned()
         }
         _ => t!("shortcuts.global").into_owned(),
     }]

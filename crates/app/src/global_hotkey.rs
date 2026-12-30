@@ -59,9 +59,9 @@ impl Backend for SystemBackend {
 /// through `cx.global_mut`, which tells the settings page that draws it.
 #[derive(Default)]
 pub(crate) struct State {
+    binding: Option<(Rc<dyn Backend>, flume::Sender<()>)>,
     chord: Option<String>,
     registration: Option<Box<dyn Any>>,
-    retry: Option<gpui::Task<()>>,
     failed: Option<(String, HotkeyError)>,
 }
 
@@ -92,30 +92,47 @@ pub(crate) fn follow(
         }
     })
     .detach();
-    cx.set_global(State::default());
+    cx.set_global(State {
+        binding: Some((Rc::clone(&backend), tx.clone())),
+        ..State::default()
+    });
     // Gives the key back before Arke quits, rather than leaving it to the process's end.
     cx.on_app_quit(|cx| {
         if cx.has_global::<State>() {
             let state = cx.global_mut::<State>();
-            state.retry = None;
+            state.binding = None;
             state.registration = None;
         }
         async {}
     })
     .detach();
     let follow_setting = move |store: &Entity<SettingsStore>, cx: &mut App| {
-        sync(store, &backend, &tx, cx);
+        sync(store, &*backend, &tx, false, cx);
     };
     follow_setting(store, cx);
     cx.observe(store, move |store, cx| follow_setting(&store, cx))
         .detach();
 }
 
+/// Only an explicit button press retries an unchanged binding.
+pub(crate) fn register_again(cx: &mut App) {
+    let Some((backend, tx)) = cx.try_global::<State>().and_then(|s| s.binding.clone()) else {
+        return;
+    };
+    let store = SettingsStore::global(cx);
+    sync(&store, &*backend, &tx, true, cx);
+}
+
+pub(crate) fn registered(cx: &App) -> bool {
+    cx.try_global::<State>().is_some_and(|s| s.registration.is_some())
+}
+
 /// Registers, replaces or gives back the key to match the setting.
 fn sync(
     store: &Entity<SettingsStore>,
-    backend: &Rc<dyn Backend>,
+    backend: &dyn Backend,
     presses: &flume::Sender<()>,
+    force: bool,
     cx: &mut App,
 ) {
     let wanted = store
@@ -126,11 +143,10 @@ fn sync(
         .and_then(|keys| keys.first())
         .and_then(|key| crate::commands::canonical(key));
     let state = cx.global_mut::<State>();
-    if state.chord == wanted {
+    if !force && state.chord == wanted {
         return;
     }
     // The old key goes first: the new one may be a change of its modifiers only.
-    state.retry = None;
     state.registration = None;
     state.failed = None;
     state.chord.clone_from(&wanted);
@@ -149,58 +165,40 @@ fn sync(
         }
         Err(err) => {
             log::warn!("global hotkey: {wanted} not registered: {err}");
-            let retryable = !matches!(err, HotkeyError::Unsupported);
-            state.failed = Some((wanted.clone(), err));
-            if retryable {
-                retry_registration(wanted, Rc::clone(backend), presses.clone(), cx);
-            }
+            state.failed = Some((wanted.clone(), err.clone()));
+            #[cfg(all(windows, not(test)))]
+            notify_failure(&wanted, &err, cx);
         }
     }
     // `global_mut` tells the settings page, which says why when the key isn't registered
     // (`redraw::Stores::HOTKEY`).
 }
 
-/// A launcher may briefly own the key during sign-in. Only retry failed bindings.
-/// Dropping the task on a settings change or quit cancels the pending timer.
-fn retry_registration(
-    wanted: String,
-    backend: Rc<dyn Backend>,
-    presses: flume::Sender<()>,
-    cx: &mut App,
-) {
-    let Some(chord) = Chord::parse(&wanted) else { return };
-    let task = cx.spawn(async move |cx| {
-        let mut seconds = 2;
-        loop {
-            let wait = std::time::Duration::from_secs(seconds);
-            cx.background_executor().timer(wait).await;
-            let done = cx.update(|cx| {
-                let state = cx.global::<State>();
-                if state.chord.as_ref() != Some(&wanted) || state.failed.is_none() {
-                    return true;
-                }
-                match backend.register(&chord, presses.clone()) {
-                    Ok(registration) => {
-                        let state = cx.global_mut::<State>();
-                        state.registration = Some(registration);
-                        state.failed = None;
-                        log::info!("global hotkey: {wanted} registered on retry");
-                        true
-                    }
-                    Err(err) => {
-                        let stop = matches!(err, HotkeyError::Unsupported);
-                        cx.global_mut::<State>().failed = Some((wanted.clone(), err));
-                        stop
-                    }
-                }
-            });
-            if done {
-                break;
-            }
-            seconds = (seconds * 2).min(60);
-        }
-    });
-    cx.global_mut::<State>().retry = Some(task);
+#[cfg(all(windows, not(test)))]
+fn notify_failure(chord: &str, err: &HotkeyError, cx: &App) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHOWING: AtomicBool = AtomicBool::new(false);
+    let key = crate::commands::display(chord, cx);
+    let reason = if matches!(err, HotkeyError::Taken) {
+        t!("shortcuts.global_taken", key = key).into_owned()
+    } else {
+        t!("shortcuts.global_failed", key = key).into_owned()
+    };
+    let message = format!("{reason}\n\n{}", t!("shortcuts.registration_help"));
+    if SHOWING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // A background start has no window. Keep the message box off the UI thread.
+    if let Err(error) = std::thread::Builder::new()
+        .name("hotkey-notice".into())
+        .spawn(move || {
+            crate::uninstall::message_box(&message, false, true);
+            SHOWING.store(false, Ordering::Release);
+        })
+    {
+        SHOWING.store(false, Ordering::Release);
+        log::warn!("could not show hotkey warning: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -330,13 +328,15 @@ mod tests {
     }
 
     #[gpui::test]
-    fn released_key_is_registered_without_a_settings_change(cx: &mut TestAppContext) {
+    fn retry_requires_a_click_and_keeps_the_key(cx: &mut TestAppContext) {
         let (fake, _) = start(cx);
         fake.taken.borrow_mut().push("1f".to_owned());
         set_key(Some("ctrl-alt-f"), cx);
         fake.taken.borrow_mut().clear();
-        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.executor().advance_clock(std::time::Duration::from_secs(65));
         cx.run_until_parked();
+        assert!(fake.live.borrow().is_empty());
+        cx.update(register_again);
         assert_eq!(*fake.live.borrow(), ["1f"]);
         cx.update(|cx| assert_eq!(failure("ctrl-alt-f", cx), None));
     }
