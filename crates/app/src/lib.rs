@@ -628,12 +628,13 @@ fn app_main(mut args: Args) {
         frame_probe::init();
         // Settings load in the background; benchmarks neither read nor write, so test folders don't
         // land in Recent.
-        let store = settings::SettingsStore::init(
+        let store = settings::SettingsStore::init_for_launch(
             if bench.is_some() {
                 None
             } else {
                 settings::default_path()
             },
+            cfg!(windows) && args.background,
             cx,
         );
         // Keys, with the shortcuts changed in Settings

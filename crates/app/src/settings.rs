@@ -1847,6 +1847,14 @@ impl Global for GlobalSettings {}
 impl SettingsStore {
     /// Creates the global settings and reads the file in the background. With `path` `None` it is memory only (tests).
     pub(crate) fn init(path: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
+        Self::init_for_launch(path, false, cx)
+    }
+
+    pub(crate) fn init_for_launch(
+        path: Option<PathBuf>,
+        logon: bool,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let store = Self::unread(path.clone(), cx);
         // Tests compare whole menus: the one-time line in More options is left to its own test.
         #[cfg(test)]
@@ -1855,7 +1863,11 @@ impl SettingsStore {
             // No file (first run) still has to report "loaded" with defaults, otherwise nothing is
             // saved until the next launch.
             let reading = json_store::read_on_thread("settings-load", move |long| {
-                read_files_at_start(&path, long)
+                if logon {
+                    file::read_at_logon(&path, long)
+                } else {
+                    read_files_at_start(&path, long)
+                }
             });
             let again = reading.again();
             store.update(cx, |store, _| store.again = Some(again));
@@ -1864,7 +1876,9 @@ impl SettingsStore {
             // otherwise defaults are used and the file is applied when it arrives (e.g. %APPDATA%
             // on a slow network). The UI thread does not touch the file, it only waits for the
             // background result.
-            reading.follow(&store, true, Self::reading_went, cx);
+            // A tray-only launch has no first window. Do not tie delivery of its
+            // settings to the graphics device race or block the UI on profile I/O.
+            reading.follow(&store, !logon, Self::reading_went, cx);
         }
         store
     }
@@ -2890,6 +2904,25 @@ mod tests {
         save_change(&path, &with_pin(r"C:\newer"), 3, &written);
         assert_eq!(load(&path).unwrap().pinned, [PathBuf::from(r"C:\newer")]);
         assert_eq!(written.lock().change, 3);
+    }
+
+    #[test]
+    fn logon_waits_for_a_late_settings_file_before_publishing_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let target = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::write(
+                target,
+                br#"{"version":4,"update_auto":false,"shortcuts":{"global_search":["alt-space"]}}"#,
+            )
+            .unwrap();
+        });
+        let files = file::read_at_logon(&path, false).unwrap();
+        writer.join().unwrap();
+        assert!(!files.first_run && !files.settings.update_auto);
+        assert_eq!(files.settings.shortcuts["global_search"][0], "alt-space");
     }
 
     /// A settings file, or the session beside it, that another program holds is no first run and

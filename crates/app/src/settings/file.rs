@@ -35,6 +35,52 @@ pub(super) struct LoadedFiles {
 /// older version's) is written again without it once the session file has it.
 pub(super) fn read_files_at_start(path: &Path, long: bool) -> std::io::Result<LoadedFiles> {
     let bytes = json_store::bytes(path)?;
+    from_startup_bytes(path, long, bytes)
+}
+
+/// At sign-in the parent directory can be visible before the profile's files.
+/// Do not publish first-run defaults (which can trigger a save) during this gap.
+/// Only the settings worker waits. This never retries a global hotkey.
+pub(super) fn read_at_logon(path: &Path, long: bool) -> std::io::Result<LoadedFiles> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let grace = Duration::from_secs(30);
+    let mut pause = Duration::from_millis(100);
+    let mut delayed = false;
+    loop {
+        let bytes = json_store::bytes(path)?;
+        let ready = bytes.as_deref().is_some_and(|raw| {
+            let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+            matches!(
+                serde_json::from_slice::<serde_json::Value>(raw),
+                Ok(serde_json::Value::Object(_))
+            )
+        });
+        if ready || start.elapsed() >= grace {
+            if delayed {
+                log::warn!(
+                    "settings-load: sign-in wait ended after {:?}, valid object: {ready}",
+                    start.elapsed()
+                );
+            }
+            return from_startup_bytes(path, long, bytes);
+        }
+        if !delayed {
+            log::warn!(
+                "settings-load: profile settings missing or incomplete at sign-in, waiting before using defaults"
+            );
+            delayed = true;
+        }
+        std::thread::sleep(pause.min(grace.saturating_sub(start.elapsed())));
+        pause = (pause * 2).min(Duration::from_secs(1));
+    }
+}
+
+fn from_startup_bytes(
+    path: &Path,
+    long: bool,
+    bytes: Option<Vec<u8>>,
+) -> std::io::Result<LoadedFiles> {
     let session_path = crate::session_state::path_beside(path);
     let session = match json_store::bytes(&session_path) {
         Err(err) if !long => return Err(err),
